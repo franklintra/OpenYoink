@@ -73,7 +73,7 @@ final class LaunchMaintenance {
             return true
         }
 
-        let domainName = Bundle.main.bundleIdentifier ?? "com.weijue.OpenYoink"
+        let domainName = Bundle.main.bundleIdentifier ?? "com.franklintra.openyoink"
         let persistent = UserDefaults.standard.persistentDomain(forName: domainName) ?? [:]
         return persistent.keys.contains { key in
             key != "OpenYoink.onboardingVersion"

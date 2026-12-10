@@ -462,7 +462,12 @@ struct TokenTrackerClient: AIUsageProviding {
         return AIUsageSnapshot(summary: summary, limits: limits, fetchedAt: now)
     }
 
+    /// Fork: no network calls at all, not even to localhost. The AI Usage
+    /// module stays compiled but every fetch fails as "not running".
+    static let networkDisabled = true
+
     private func get(_ function: String, query: [String: String], now: Date) async throws -> Data {
+        if Self.networkDisabled { throw URLError(.cannotConnectToHost) }
         var components = URLComponents(string: "http://localhost:\(port)/functions/\(function)")!
         var items = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         if function == "tokentracker-usage-summary" {

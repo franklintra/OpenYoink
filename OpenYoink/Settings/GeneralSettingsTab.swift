@@ -257,23 +257,7 @@ struct GeneralSettingsTab: View {
                     .foregroundStyle(.secondary)
             }
 
-            // Automatic update checks (the app's only network use; manual checks are
-// in the menu bar menu).
-            Section("Updates") {
-                Toggle("Automatically check for updates", isOn: $settings.autoUpdateCheckEnabled)
-                Text("Update checks contact GitHub Pages and releases only; nothing else uses the network.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if case .error(let message) = updateController.status {
-                    Label(message, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Button("Download Latest Release…") {
-                        updateController.openManualDownloadPage()
-                    }
-                }
-            }
+            // Fork: no updater, so no Updates section.
         }
         .onAppear { launchAtLoginController.refresh() }
         .alert("Apply Workflow Preset?", isPresented: Binding(
