@@ -176,19 +176,14 @@ final class DepotAPITests: XCTestCase {
         XCTAssertTrue(form.contains("name=\"name\"\r\n\r\nNouveau"))
     }
 
-    func testSetExpiryNeverRecreatesSameKey() async throws {
-        FakeServer.reply = { request in
-            request.url?.query == "share"
-                ? (200, "created share: https://depot.tranie.org/envoi/fileKey123/x") : (200, "")
-        }
+    // Item 5: expiry changes go through copyparty's own edit, never rm + recreate.
+    func testSetExpiryNeverUsesEshareOnly() async throws {
         let share = DepotAPI.parseShares(Self.sharesPage)[0]
         try await api().setExpiry(share, minutes: 0, now: Date(timeIntervalSince1970: 1796900100))
-        XCTAssertEqual(FakeServer.seen.map { $0.url.query ?? "" }, ["skey=fileKey123&eshare=rm", "share"])
-        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: FakeServer.seen[1].body) as? [String: Any])
-        XCTAssertEqual(body["k"] as? String, "fileKey123")
-        XCTAssertEqual(body["exp"] as? String, "")
-        XCTAssertEqual(body["perms"] as? [String], ["get"])
-        XCTAssertEqual(body["vp"] as? [String], ["/partages/2026-12-10/abc/rapport & annexes é.pdf"])
+        XCTAssertEqual(FakeServer.seen.count, 1)
+        let query = try XCTUnwrap(FakeServer.seen.first?.url.query)
+        XCTAssertTrue(query.hasPrefix("skey=fileKey123&eshare="))
+        XCTAssertFalse(query.contains("rm"))
     }
 
     func testSetExpiryOnLiveShareMovesIt() async throws {
@@ -196,6 +191,64 @@ final class DepotAPITests: XCTestCase {
         // Expires at t0+3600; asking for 1 day from t0+600 moves it by 1440-50 minutes.
         try await api().setExpiry(share, minutes: 1440, now: Date(timeIntervalSince1970: 1796900600))
         XCTAssertEqual(FakeServer.seen.map { $0.url.query ?? "" }, ["skey=fileKey123&eshare=1390"])
+    }
+
+    func testEshareDeltas() {
+        let shares = DepotAPI.parseShares(Self.sharesPage)
+        let live = shares[0], never = shares[1]
+        let now = Date(timeIntervalSince1970: 1796900600)
+        XCTAssertNil(DepotAPI.eshareDelta(for: never, minutes: 0, now: now), "already Jamais")
+        XCTAssertEqual(DepotAPI.eshareDelta(for: never, minutes: 1440, now: now), 1440)
+        let expired = Date(timeIntervalSince1970: 1796903600 + 10)
+        XCTAssertEqual(DepotAPI.eshareDelta(for: live, minutes: 60, now: expired), 60)
+        let toNever = try? XCTUnwrap(DepotAPI.eshareDelta(for: live, minutes: 0, now: now))
+        XCTAssertGreaterThan(toNever ?? 0, 50 * 365 * 24 * 60)
+        var farLive = live
+        farLive.expires = now.addingTimeInterval(Double(DepotAPI.neverMinutes) * 60)
+        XCTAssertTrue(farLive.isNever(now: now))
+        XCTAssertFalse(live.isNever(now: now))
+    }
+
+    func testInfiniteTimesDoNotCrash() {
+        let page = Self.sharesPage.replacingOccurrences(of: "<td>1796903600</td>", with: "<td>inf</td>")
+            .replacingOccurrences(of: "<td>1796900000</td>", with: "<td>nan</td>")
+        let shares = DepotAPI.parseShares(page)
+        XCTAssertEqual(shares.count, 2)
+        XCTAssertNil(shares[0].expires)
+        XCTAssertNil(DepotAPI.eshareDelta(for: shares[0], minutes: 0))
+    }
+
+    // Item 4: a day folder (or /partages itself) is never shared.
+    func testShareRefusesDayFolder() async {
+        let day = DepotAPI.Share(key: "", path: "partages/2026-12-10", files: [], permissions: "rg",
+                                 owner: "", created: Date(), expires: nil, hasPassword: false)
+        let root = DepotAPI.Share(key: "", path: "partages", files: [], permissions: "rg",
+                                  owner: "", created: Date(), expires: nil, hasPassword: false)
+        for share in [day, root] {
+            do {
+                _ = try await api().reshare(share, minutes: 60)
+                XCTFail("shared \(share.path)")
+            } catch {}
+        }
+        XCTAssertTrue(FakeServer.seen.isEmpty)
+        FakeServer.reply = { _ in (200, "created share: https://depot.tranie.org/envoi/k/") }
+        let folder = DepotAPI.Share(key: "", path: "partages/2026-12-10/abc", files: [], permissions: "rg",
+                                    owner: "", created: Date(), expires: nil, hasPassword: false)
+        _ = try? await api().reshare(folder, minutes: 60)
+        XCTAssertEqual(FakeServer.seen.count, 1)
+    }
+
+    // Item 19: deleting a multi-file share removes only its files.
+    func testMultiFileShareDeletesOnlyItsFiles() async throws {
+        let share = DepotAPI.Share(key: "k", path: "partages/2026-12-10/abc", files: ["a.txt", "b.txt"],
+                                   permissions: "g", owner: "partage", created: Date(), expires: nil,
+                                   hasPassword: false)
+        XCTAssertEqual(share.remotePaths, ["/partages/2026-12-10/abc/a.txt", "/partages/2026-12-10/abc/b.txt"])
+        try await api().delete(share.remotePaths)
+        let body = try JSONSerialization.jsonObject(with: FakeServer.seen[0].body) as? [String]
+        XCTAssertEqual(body, share.remotePaths)
+        let folder = DepotAPI.parseShares(Self.sharesPage)[1]
+        XCTAssertEqual(folder.remotePaths, ["/partages/2026-12-10/def/Photos"])
     }
 
     func testRefusalSurfacesAsError() async {
@@ -219,9 +272,76 @@ final class DepotAPITests: XCTestCase {
 
     func testTransportPolicy() {
         XCTAssertTrue(DepotShareClient.isAllowedTransport(URL(string: "https://personal-vps.tail2293cd.ts.net:3923")!))
-        XCTAssertTrue(DepotShareClient.isAllowedTransport(URL(string: "http://100.91.125.82:13923")!))
+        XCTAssertFalse(DepotShareClient.isAllowedTransport(URL(string: "http://100.91.125.82:13923")!))
+        XCTAssertFalse(DepotShareClient.isAllowedTransport(URL(string: "https://evil.example.com")!))
+        XCTAssertFalse(DepotShareClient.isAllowedTransport(URL(string: "http://personal-vps.tail2293cd.ts.net:3923")!))
         XCTAssertFalse(DepotShareClient.isAllowedTransport(URL(string: "http://depot.tranie.org")!))
         XCTAssertFalse(DepotShareClient.isAllowedTransport(URL(string: "http://192.168.1.2:3923")!))
         XCTAssertFalse(DepotShareClient.isAllowedTransport(URL(string: "https://user:pw@depot.tranie.org")!))
+    }
+
+    // Item 1: an inbox download never removes or replaces a local file.
+    func testDownloadNeverReplacesAnything() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("oy-dl-\(UUID().uuidString)")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        func incoming(_ text: String) throws -> URL {
+            let url = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try Data(text.utf8).write(to: url)
+            return url
+        }
+        try Data("mine".utf8).write(to: directory.appendingPathComponent("a.txt"))
+        let factures = directory.appendingPathComponent("Factures")
+        try manager.createDirectory(at: factures, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: factures.appendingPathComponent("x.pdf"))
+        try manager.createSymbolicLink(atPath: directory.appendingPathComponent("b.txt").path,
+                                       withDestinationPath: "/nonexistent")
+
+        let a = try PartagesModel.placeDownload(try incoming("new"), named: "a.txt", in: directory)
+        XCTAssertEqual(a.lastPathComponent, "a 2.txt")
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("a.txt"), encoding: .utf8), "mine")
+        let f = try PartagesModel.placeDownload(try incoming("new"), named: "Factures", in: directory)
+        XCTAssertEqual(f.lastPathComponent, "Factures 2")
+        XCTAssertTrue(manager.fileExists(atPath: factures.appendingPathComponent("x.pdf").path))
+        let b = try PartagesModel.placeDownload(try incoming("new"), named: "b.txt", in: directory)
+        XCTAssertEqual(b.lastPathComponent, "b 2.txt")
+        let traversal = try PartagesModel.placeDownload(try incoming("new"), named: "../../evil", in: directory)
+        XCTAssertEqual(traversal.deletingLastPathComponent().standardizedFileURL, directory.standardizedFileURL)
+        XCTAssertFalse(traversal.lastPathComponent.hasPrefix("."))
+    }
+
+    // Item 2 (and 6): a refused file is set aside and the queue goes on;
+    // only a second refusal in a row pauses; only connectivity retries.
+    func testFailureActions() {
+        let refused = DepotShareClient.ClientError.refused(status: 400, message: "bad name")
+        XCTAssertEqual(ShareCoordinator.failureAction(for: refused, consecutiveRefusals: 0),
+                       .drop("refusé par le dépôt (400)"))
+        XCTAssertEqual(ShareCoordinator.failureAction(for: refused, consecutiveRefusals: 1),
+                       .dropAndPause("refusé par le dépôt (400)"))
+        XCTAssertEqual(ShareCoordinator.failureAction(for: URLError(.notConnectedToInternet), consecutiveRefusals: 0),
+                       .retryLater)
+        XCTAssertEqual(ShareCoordinator.failureAction(for: DepotShareClient.ClientError.server(status: 502),
+                                                      consecutiveRefusals: 0), .retryLater)
+        if case .drop = ShareCoordinator.failureAction(for: URLError(.serverCertificateUntrusted),
+                                                       consecutiveRefusals: 0) {} else {
+            XCTFail("a certificate error must not retry forever")
+        }
+    }
+
+    // Item 13: the inbox shows hidden and odd names with a warning.
+    func testInboxListsOddNamesWithWarning() throws {
+        let json = """
+        {"dirs":[{"href":".admin/","sz":1,"ts":1}],
+         "files":[{"href":".cache","sz":1,"ts":1},{"href":"a%2Fb","sz":1,"ts":1},{"href":"ok.txt","sz":2,"ts":1}]}
+        """
+        let root = try DepotAPI.parseListing(Data(json.utf8), folder: "/", showOdd: true)
+        XCTAssertEqual(root.map(\.name), ["a/b", "ok.txt"], "dot names at the top stay hidden")
+        XCTAssertNotNil(root[0].warning)
+        let deeper = try DepotAPI.parseListing(Data(json.utf8), folder: "/videos", showOdd: true)
+        XCTAssertEqual(deeper.map(\.name), [".admin", ".cache", "a/b", "ok.txt"])
+        XCTAssertEqual(deeper[1].warning, "fichier caché")
+        XCTAssertNoThrow(try api(.admin).checkedSegments("/videos/.cache"))
+        XCTAssertThrowsError(try api(.admin).checkedSegments("/.admin/x"))
     }
 }

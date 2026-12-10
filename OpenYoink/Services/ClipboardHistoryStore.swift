@@ -117,7 +117,7 @@ final class ClipboardHistoryStore {
         let changeCount = pasteboard.changeCount
         guard changeCount != lastChangeCount else { return }
         lastChangeCount = changeCount
-        let types = Set((pasteboard.pasteboardItems ?? []).flatMap { $0.types.map(\.rawValue) })
+        let types = ClipboardHistoryPolicy.allTypes(of: pasteboard)
             .union((pasteboard.types ?? []).map(\.rawValue))
         let isFileCopy = types.contains(NSPasteboard.PasteboardType.fileURL.rawValue)
         let fileURLs = isFileCopy ? pasteboard.fileURLs() : []

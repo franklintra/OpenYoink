@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -121,6 +122,16 @@ enum ClipboardHistoryPolicy {
     /// - a single image file copied in Finder, which carries no bitmap: the
     ///   file's image is recorded.
     /// Several files, or any non-image file, stay excluded.
+    /// Fork: every type of every item, plus the pasteboard's own list: a
+    /// password manager may mark only one item, or only the pasteboard.
+    static func allTypes(of pasteboard: NSPasteboard) -> Set<String> {
+        var types = Set((pasteboard.types ?? []).map(\.rawValue))
+        for item in pasteboard.pasteboardItems ?? [] {
+            types.formUnion(item.types.map(\.rawValue))
+        }
+        return types
+    }
+
     static func permits(types: Set<String>, fileURLs: [URL] = [], sourceIsIgnored: Bool) -> Bool {
         guard !sourceIsIgnored, types.isDisjoint(with: sensitiveTypes) else { return false }
         guard types.contains("public.file-url") else { return true }

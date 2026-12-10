@@ -30,14 +30,38 @@ struct ShareActivity: Equatable, Sendable {
 /// out: no symbolic link (at the top or inside a folder), no device or
 /// socket, no path with "..".
 enum ShareInputCheck {
+    /// The same check off the main actor: a folder is walked file by file.
+    static func problemAsync(with url: URL) async -> String? {
+        await Task.detached(priority: .userInitiated) { problem(with: url) }.value
+    }
+
     static func problem(with url: URL) -> String? {
         guard url.isFileURL, url.path.hasPrefix("/") else { return "pas un fichier local" }
         if url.pathComponents.contains("..") { return "chemin refusé" }
+        if let link = symlinkComponent(of: url.path) { return "lien symbolique refusé : \(link)" }
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
         guard let values = try? url.resourceValues(forKeys: keys) else { return "fichier introuvable" }
         if values.isSymbolicLink == true { return "lien symbolique refusé" }
         if values.isDirectory == true { return folderProblem(url) }
         if values.isRegularFile != true { return "ni fichier ni dossier" }
+        return nil
+    }
+
+    /// The system's own root links (/tmp, /var, /etc → /private/…), which
+    /// only root can change.
+    private static let systemLinks: Set<String> = ["/tmp", "/var", "/etc"]
+
+    /// The first component of `path` that is a symbolic link, if any: a
+    /// folder above the file swapped for a link since it was picked.
+    static func symlinkComponent(of path: String) -> String? {
+        var current = ""
+        for part in path.split(separator: "/") {
+            current += "/" + part
+            if systemLinks.contains(current) { continue }
+            var info = stat()
+            guard lstat(current, &info) == 0 else { return nil }
+            if (info.st_mode & S_IFMT) == S_IFLNK { return current }
+        }
         return nil
     }
 
@@ -95,6 +119,7 @@ final class ShareCoordinator: NSObject {
     private var bytesSent: Int64 = 0
     private var bytesTotal: Int64 = 0
     private var cancelledJobIDs: Set<UUID> = []
+    private var consecutiveRefusals = 0
     private var lastReportedPercent = -1
     /// Bytes of the running folder: finished files, plus each file in flight.
     private var folderDoneBytes: Int64 = 0
@@ -185,13 +210,14 @@ final class ShareCoordinator: NSObject {
         let media = urls.filter { url in
             let didAccess = url.startAccessingSecurityScopedResource()
             defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-            if let problem = ShareInputCheck.problem(with: url) {
-                refused.append("\(url.lastPathComponent) : \(problem)")
-                return false
-            }
+            // A folder is refused before the input check would walk it.
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
             if isDirectory || !Self.isImageOrMovie(url) {
                 refused.append("\(url.lastPathComponent) : ni photo ni vidéo")
+                return false
+            }
+            if let problem = ShareInputCheck.problem(with: url) {
+                refused.append("\(url.lastPathComponent) : \(problem)")
                 return false
             }
             return true
@@ -280,6 +306,7 @@ final class ShareCoordinator: NSObject {
         let fileURLs = urls.filter(\.isFileURL)
         guard !fileURLs.isEmpty else { return }
         isPausedAfterRefusal = false
+        consecutiveRefusals = 0
         lastFailure = nil
         let batchID = UUID()
         Task { @MainActor in
@@ -297,7 +324,7 @@ final class ShareCoordinator: NSObject {
                 }
             }
             self.queue.batches.append(DepotShareBatch(id: batchID, total: fileURLs.count,
-                                                      links: [], failures: failures))
+                                                      links: [], failures: failures, createdAt: Date()))
             self.queue.jobs.append(contentsOf: jobs)
             self.queueStore.save(self.queue)
             self.finishBatchIfDone(batchID)
@@ -305,7 +332,7 @@ final class ShareCoordinator: NSObject {
         }
     }
 
-    private enum JobError: Error {
+    enum JobError: Error {
         case sourceGone
         case refused(String)
     }
@@ -314,7 +341,8 @@ final class ShareCoordinator: NSObject {
                          zipLink: Bool) async throws -> DepotShareJob {
         let didAccess = url.startAccessingSecurityScopedResource()
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-        if let problem = ShareInputCheck.problem(with: url) { throw JobError.refused(problem) }
+        if url.lastPathComponent.hasPrefix(".") { throw JobError.refused("fichier caché refusé") }
+        if let problem = await ShareInputCheck.problemAsync(with: url) { throw JobError.refused(problem) }
         let id = UUID()
         let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         if isDirectory {
@@ -470,12 +498,16 @@ final class ShareCoordinator: NSObject {
     /// Returns false when the queue should stop until the next trigger.
     private func run(_ job: DepotShareJob) async -> Bool {
         var job = job
+        guard job.attempts < DepotShareClient.maxAttempts else {
+            drop(job, reason: "trop d'essais (\(job.attempts))")
+            return true
+        }
         job.attempts += 1
         update(job)
         guard let client = DepotShareClient.fromDefaults() else {
             isPausedAfterRefusal = true
             fail(title: "Partage en attente",
-                 body: "Adresse du dépôt refusée : https, ou http sur le tailnet seulement.")
+                 body: "Adresse du dépôt refusée : https vers le VPS seulement.")
             return false
         }
         do {
@@ -483,21 +515,89 @@ final class ShareCoordinator: NSObject {
             if let done = job.remotePath {
                 remotePath = done
             } else {
-                remotePath = try await upload(job, client: client)
+                do {
+                    remotePath = try await upload(job, client: client)
+                } catch let error as DepotShareClient.ClientError where job.expandOnServer == true {
+                    // A retry after a lost answer: the hook refuses because
+                    // the folder it made last time is there. That is a success.
+                    let current = queue.jobs.first(where: { $0.id == job.id }) ?? job
+                    guard case .refused = error, current.attempts > 1, let folder = current.remoteFolder,
+                          await Self.remoteFolderHasFiles(folder + job.name, client: client) else { throw error }
+                    remotePath = folder + job.name
+                }
+                // upload() stored the remote folder and the finished files.
+                job = queue.jobs.first(where: { $0.id == job.id }) ?? job
                 job.remotePath = remotePath
                 update(job)
             }
             try Task.checkCancellation()
-            var link = try await client.makeLink(
-                remotePath: remotePath,
-                expiryMinutes: job.expiryMinutes ?? DepotShareExpiry.default.minutes,
-                isFolder: job.isFolder
-            )
+            // The key is chosen once and kept: if the answer to a link
+            // request was lost, the retry finds the link made with it.
+            let key = job.shareKey ?? DepotShareClient.randomToken(length: 20)
+            if job.shareKey == nil {
+                job.shareKey = key
+                update(job)
+            }
+            var link: String
+            do {
+                link = try await client.makeLink(
+                    remotePath: remotePath,
+                    expiryMinutes: job.expiryMinutes ?? DepotShareExpiry.default.minutes,
+                    isFolder: job.isFolder, key: key
+                )
+            } catch DepotShareClient.ClientError.refused(let status, let message) where message.contains("already in use") {
+                guard let existing = try? await DepotAPI(baseURL: client.baseURL, account: .partage).listShares()
+                    .first(where: { $0.key == key }) else {
+                    throw DepotShareClient.ClientError.refused(status: status, message: message)
+                }
+                link = existing.link()
+            }
             if job.isFolder && job.wantsZipLink == true { link += "?zip" }
+            consecutiveRefusals = 0
             complete(job, link: link)
             return true
         } catch {
             return handleFailure(error, job: job)
+        }
+    }
+
+    private static func remoteFolderHasFiles(_ path: String, client: DepotShareClient) async -> Bool {
+        let api = DepotAPI(baseURL: client.baseURL, account: .partage)
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        return (try? await api.list(trimmed).isEmpty == false) ?? false
+    }
+
+    /// What the queue does after a failed job.
+    enum FailureAction: Equatable {
+        /// Set the job aside with this reason; the next job goes.
+        case drop(String)
+        /// Set the job aside and pause the queue until the next share.
+        case dropAndPause(String)
+        /// Keep the job and pause the queue (nothing can work until fixed).
+        case pause(String)
+        /// Keep the job; the path monitor or the timer tries again.
+        case retryLater
+    }
+
+    /// A refused file (4xx) is set aside so it never blocks the files
+    /// behind it. Two refusals in a row more likely mean the account itself
+    /// is refused: then the queue pauses, so wrong passwords never pile up
+    /// toward copyparty's ban.
+    nonisolated static func failureAction(for error: any Error, consecutiveRefusals: Int) -> FailureAction {
+        switch error {
+        case DepotShareClient.ClientError.missingPassword:
+            return .pause("Mot de passe introuvable dans le trousseau (depot-share).")
+        case DepotShareClient.ClientError.refused(let status, _):
+            let reason = "refusé par le dépôt (\(status))"
+            return consecutiveRefusals + 1 >= 2 ? .dropAndPause(reason) : .drop(reason)
+        case JobError.sourceGone:
+            return .drop("fichier introuvable")
+        case JobError.refused(let reason):
+            return .drop(reason)
+        case DepotShareClient.ClientError.invalidName:
+            return .drop("nom de fichier refusé")
+        default:
+            return DepotShareClient.isTransient(error) ? .retryLater : .drop(error.localizedDescription)
         }
     }
 
@@ -506,34 +606,25 @@ final class ShareCoordinator: NSObject {
             drop(job, reason: "annulé")
             return true
         }
-        switch error {
-        case DepotShareClient.ClientError.missingPassword:
-            isPausedAfterRefusal = true
-            fail(title: "Partage en attente",
-                 body: "Mot de passe introuvable dans le trousseau (depot-share). Les envois reprendront au prochain partage.")
-            return false
-        case DepotShareClient.ClientError.refused(let status, _):
-            isPausedAfterRefusal = true
-            logger.error("Depot refused an upload: \(status)")
-            fail(title: "Le dépôt refuse l'envoi",
-                 body: "\(job.name) (\(status)). Envois en pause jusqu'au prochain partage.")
-            return false
-        case JobError.sourceGone:
-            drop(job, reason: "fichier introuvable")
-            return true
-        case JobError.refused(let reason):
+        let action = Self.failureAction(for: error, consecutiveRefusals: consecutiveRefusals)
+        if case DepotShareClient.ClientError.refused = error {
+            consecutiveRefusals += 1
+            logger.error("Depot refused an upload")
+        }
+        switch action {
+        case .drop(let reason):
             drop(job, reason: reason)
             return true
-        case DepotShareClient.ClientError.invalidName:
-            drop(job, reason: "nom de fichier refusé")
-            return true
-        default:
-            guard DepotShareClient.isTransient(error) else {
-                drop(job, reason: error.localizedDescription)
-                return true
-            }
-            // Offline or server down: keep it, the path monitor or the timer
-            // tries again.
+        case .dropAndPause(let reason):
+            drop(job, reason: reason)
+            isPausedAfterRefusal = true
+            fail(title: "Le dépôt refuse les envois", body: "Envois en pause jusqu'au prochain partage (\(reason)).")
+            return false
+        case .pause(let message):
+            isPausedAfterRefusal = true
+            fail(title: "Partage en attente", body: message + " Les envois reprendront au prochain partage.")
+            return false
+        case .retryLater:
             logger.info("A share will retry: \(error.localizedDescription, privacy: .public)")
             return false
         }
@@ -569,7 +660,7 @@ final class ShareCoordinator: NSObject {
         }
         defer { scoped?.stopAccessingSecurityScopedResource() }
         // The file may have been swapped for a link since it was queued.
-        if job.stagedPath == nil, let problem = ShareInputCheck.problem(with: fileURL) {
+        if job.stagedPath == nil, let problem = await ShareInputCheck.problemAsync(with: fileURL) {
             throw JobError.refused(problem)
         }
         guard FileManager.default.isReadableFile(atPath: fileURL.path) else { throw JobError.sourceGone }
@@ -581,8 +672,9 @@ final class ShareCoordinator: NSObject {
         // A big folder: the depot's hook expands "<name>.oyexpand.zip" into
         // "<name>/" before the PUT answers.
         let uploadName = job.expandOnServer == true ? job.name + DepotShareClient.expandSuffix : job.name
+        // The hook may take up to 600 s (t600) after the last byte.
         let path = try await client.upload(fileURL: fileURL, remoteFolder: remoteFolder, name: uploadName,
-                                          replace: true) { sent, total in
+                                          replace: true, timeout: job.expandOnServer == true ? 900 : 300) { sent, total in
             Task { @MainActor in ShareCoordinator.shared.reportProgress(sent: sent, total: total, jobID: jobID) }
         }
         return job.expandOnServer == true ? remoteFolder + job.name : path
@@ -611,7 +703,7 @@ final class ShareCoordinator: NSObject {
             func start(_ relative: String) {
                 group.addTask {
                     let fileURL = folderURL.appendingPathComponent(relative)
-                    if let problem = ShareInputCheck.problem(with: fileURL) {
+                    if let problem = await ShareInputCheck.problemAsync(with: fileURL) {
                         return (relative, 0, JobError.refused("\(relative) : \(problem)"))
                     }
                     do {
@@ -706,11 +798,27 @@ final class ShareCoordinator: NSObject {
 
     private func drop(_ job: DepotShareJob, reason: String) {
         removeJob(job)
+        removeRemoteOrphan(of: job)
         if let index = queue.batches.firstIndex(where: { $0.id == job.batchID }) {
             queue.batches[index].failures.append("\(job.name) : \(reason)")
         }
         queueStore.save(queue)
         finishBatchIfDone(job.batchID)
+    }
+
+    /// A dropped or cancelled job leaves no files on the depot: its random
+    /// folder holds only this job's upload, and no link points to it yet.
+    private func removeRemoteOrphan(of job: DepotShareJob) {
+        guard let folder = job.remoteFolder, let client = DepotShareClient.fromDefaults() else { return }
+        let path = folder.hasSuffix("/") ? String(folder.dropLast()) : folder
+        let api = DepotAPI(baseURL: client.baseURL, account: .partage)
+        Task {
+            do {
+                try await api.delete([path])
+            } catch {
+                Log.make(category: "Share").info("Orphan upload left on the depot: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     private func removeJob(_ job: DepotShareJob) {
@@ -721,6 +829,8 @@ final class ShareCoordinator: NSObject {
     }
 
     private static let cancelledSuffix = " : annulé"
+    /// How long after the request a finished batch may still fill the clipboard.
+    static let clipboardWindow: TimeInterval = 120
 
     private func finishBatchIfDone(_ batchID: UUID) {
         guard let index = queue.batches.firstIndex(where: { $0.id == batchID }) else { return }
@@ -730,10 +840,18 @@ final class ShareCoordinator: NSObject {
         queue.batches.remove(at: index)
         queueStore.save(queue)
 
-        if !batch.links.isEmpty {
+        // A batch that ends long after the request (it waited for the
+        // network) must not replace what the user copied since: the
+        // notification offers "Copier le lien" instead.
+        let isLate = Date().timeIntervalSince(batch.createdAt ?? .distantPast) > Self.clipboardWindow
+        if !batch.links.isEmpty && !isLate {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(batch.links.joined(separator: "\n"), forType: .string)
+        }
+        if isLate && !batch.links.isEmpty {
+            notifyLinksReady(batch.links, failures: batch.failures)
+            return
         }
         let onlyCancelled = !batch.failures.isEmpty
             && batch.failures.allSatisfy { $0.hasSuffix(Self.cancelledSuffix) }
@@ -811,15 +929,35 @@ final class ShareCoordinator: NSObject {
     // MARK: - Notifications
 
     private var didRequestAuthorization = false
+    nonisolated static let linkCategory = "depot-links"
+    nonisolated static let copyAction = "copy-links"
 
-    func notify(title: String, body: String) {
+    private func notifyLinksReady(_ links: [String], failures: [String]) {
+        let body = (links.count == 1 ? links[0] : "\(links.count) liens depot.tranie.org")
+            + (failures.isEmpty ? "" : "\nPas envoyé : " + failures.joined(separator: ", "))
+        notify(title: links.count == 1 ? "Lien prêt" : "Liens prêts", body: body,
+               category: Self.linkCategory, userInfo: ["links": links])
+        if !failures.isEmpty { lastFailure = "Pas envoyé : " + failures.joined(separator: ", "); refreshStatus() }
+    }
+
+    func notify(title: String, body: String, category: String? = nil, userInfo: [String: Any] = [:]) {
         let center = UNUserNotificationCenter.current()
+        let info = userInfo as? [String: [String]] ?? [:]
         let post = {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
+            if let category {
+                content.categoryIdentifier = category
+                content.userInfo = info
+            }
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
+        center.setNotificationCategories([UNNotificationCategory(
+            identifier: Self.linkCategory,
+            actions: [UNNotificationAction(identifier: Self.copyAction, title: "Copier le lien", options: [])],
+            intentIdentifiers: [], options: []
+        )])
         if didRequestAuthorization {
             post()
             return
@@ -835,6 +973,23 @@ extension ShareCoordinator: UNUserNotificationCenterDelegate {
                                             willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list])
+    }
+
+    /// "Copier le lien" (or a click on the notification) copies the links.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let links = response.notification.request.content.userInfo["links"] as? [String] ?? []
+        let copies = response.actionIdentifier == ShareCoordinator.copyAction
+            || response.actionIdentifier == UNNotificationDefaultActionIdentifier
+        if copies, !links.isEmpty {
+            let text = links.joined(separator: "\n")
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+        completionHandler()
     }
 }
 
@@ -858,15 +1013,17 @@ final class DepotExpiryChooser: NSObject, NSWindowDelegate {
     private var outsideClickMonitor: Any?
     private var timeout: Timer?
 
-    static func present(fileCount: Int, hasFolder: Bool, at point: CGPoint = NSEvent.mouseLocation,
+    /// `immich`: a plain confirmation for share.tranie.org (no duration).
+    static func present(names: [String], hasFolder: Bool, immich: Bool = false,
+                        at point: CGPoint = NSEvent.mouseLocation,
                         completion: @escaping (DepotExpiryChoice?) -> Void) {
         current?.finish(nil)
-        let chooser = DepotExpiryChooser(fileCount: fileCount, hasFolder: hasFolder, completion: completion)
+        let chooser = DepotExpiryChooser(names: names, hasFolder: hasFolder, immich: immich, completion: completion)
         current = chooser
         chooser.show(at: point)
     }
 
-    private init(fileCount: Int, hasFolder: Bool, completion: @escaping (DepotExpiryChoice?) -> Void) {
+    private init(names: [String], hasFolder: Bool, immich: Bool, completion: @escaping (DepotExpiryChoice?) -> Void) {
         self.completion = completion
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 96),
                         styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView, .utilityWindow],
@@ -881,8 +1038,8 @@ final class DepotExpiryChooser: NSObject, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.delegate = self
-        panel.title = "Durée du lien"
-        let view = ExpiryChooserView(fileCount: fileCount, hasFolder: hasFolder,
+        panel.title = immich ? "Partager sur share.tranie.org" : "Durée du lien"
+        let view = ExpiryChooserView(names: names, hasFolder: hasFolder, immich: immich,
                                      defaultMinutes: DepotShareClient.defaultExpiryMinutes()) { [weak self] choice in
             self?.finish(choice)
         }
@@ -929,11 +1086,17 @@ final class DepotExpiryChooser: NSObject, NSWindowDelegate {
 }
 
 private struct ExpiryChooserView: View {
-    let fileCount: Int
+    let names: [String]
     let hasFolder: Bool
+    let immich: Bool
     let defaultMinutes: Int
     let onPick: (DepotExpiryChoice?) -> Void
     @State private var zipLink = false
+
+    static func summary(_ names: [String]) -> String {
+        let shown = names.prefix(5).joined(separator: ", ")
+        return names.count > 5 ? shown + " et \(names.count - 5) autre(s)" : shown
+    }
 
     private func pick(_ minutes: Int) {
         onPick(DepotExpiryChoice(minutes: minutes, zipLink: hasFolder && zipLink))
@@ -941,16 +1104,29 @@ private struct ExpiryChooserView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(fileCount > 1 ? "Partager \(fileCount) éléments sur depot.tranie.org"
-                               : "Partager sur depot.tranie.org")
+            Text((names.count > 1 ? "Partager \(names.count) éléments sur " : "Partager sur ")
+                 + (immich ? "share.tranie.org" : "depot.tranie.org"))
                 .font(.headline)
+            // What will go out, so a wrong selection is caught here.
+            Text(Self.summary(names))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .truncationMode(.middle)
+                .frame(maxWidth: 420, alignment: .leading)
             HStack(spacing: 6) {
-                ForEach(DepotShareExpiry.allCases) { expiry in
-                    if expiry.minutes == defaultMinutes {
-                        Button(expiry.title) { pick(expiry.minutes) }
-                            .keyboardShortcut(.defaultAction)
-                    } else {
-                        Button(expiry.title) { pick(expiry.minutes) }
+                if immich {
+                    Button("Partager") { pick(0) }
+                        .keyboardShortcut(.defaultAction)
+                    Button("Annuler") { onPick(nil) }
+                } else {
+                    ForEach(DepotShareExpiry.allCases) { expiry in
+                        if expiry.minutes == defaultMinutes {
+                            Button(expiry.title) { pick(expiry.minutes) }
+                                .keyboardShortcut(.defaultAction)
+                        } else {
+                            Button(expiry.title) { pick(expiry.minutes) }
+                        }
                     }
                 }
                 Button("Annuler") { onPick(nil) }
@@ -960,11 +1136,11 @@ private struct ExpiryChooserView: View {
                     .accessibilityLabel("Annuler")
             }
             .controlSize(.regular)
-            if hasFolder {
+            if hasFolder && !immich {
                 Toggle("Copier le lien de téléchargement zip du dossier", isOn: $zipLink)
                     .toggleStyle(.checkbox)
             }
-            Text("Durée du lien. Échap pour annuler.")
+            Text(immich ? "Échap pour annuler." : "Durée du lien. Échap pour annuler.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -989,7 +1165,7 @@ final class ShareServiceProvider: NSObject {
                 let hasFolder = urls.contains {
                     (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
                 }
-                DepotExpiryChooser.present(fileCount: urls.count, hasFolder: hasFolder) { choice in
+                DepotExpiryChooser.present(names: urls.map(\.lastPathComponent), hasFolder: hasFolder) { choice in
                     guard let choice else { return }
                     ShareCoordinator.shared.shareToDepot(urls, expiryMinutes: choice.minutes, zipLink: choice.zipLink)
                 }
@@ -999,7 +1175,18 @@ final class ShareServiceProvider: NSObject {
 
     @objc func shareToImmich(_ pboard: NSPasteboard, userData: String?,
                              error: AutoreleasingUnsafeMutablePointer<NSString?>) {
-        ShareCoordinator.shared.shareToImmich(Self.fileURLs(in: pboard))
+        let urls = Self.fileURLs(in: pboard)
+        guard !urls.isEmpty else { return }
+        // Confirm first: the photos become reachable from the internet.
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                DepotExpiryChooser.present(names: urls.map(\.lastPathComponent), hasFolder: false,
+                                           immich: true) { choice in
+                    guard choice != nil else { return }
+                    ShareCoordinator.shared.shareToImmich(urls)
+                }
+            }
+        }
     }
 
     private static func fileURLs(in pboard: NSPasteboard) -> [URL] {

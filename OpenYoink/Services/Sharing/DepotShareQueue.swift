@@ -32,6 +32,10 @@ struct DepotShareJob: Codable, Identifiable, Equatable, Sendable {
     var expandOnServer: Bool?
     /// Copy the folder's zip download link instead of the browsable one.
     var wantsZipLink: Bool?
+    /// The copyparty share key, chosen before the first link request and
+    /// kept, so a retry after a lost answer finds the link instead of
+    /// making a second one.
+    var shareKey: String?
 
     var isFolder: Bool { folderFiles != nil || expandOnServer == true }
 }
@@ -67,6 +71,9 @@ struct DepotShareBatch: Codable, Equatable, Sendable {
     var total: Int
     var links: [String]
     var failures: [String]
+    /// When the user asked; a batch that ends much later notifies with a
+    /// "Copier" action instead of replacing the clipboard. Nil in old queues.
+    var createdAt: Date?
 }
 
 struct DepotShareQueueFile: Codable, Equatable, Sendable {

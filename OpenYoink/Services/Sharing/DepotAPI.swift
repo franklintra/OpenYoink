@@ -103,8 +103,14 @@ struct DepotAPI: Sendable {
     /// account's root.
     func checkedSegments(_ path: String) throws -> [String] {
         let segments = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        guard segments.allSatisfy({ DepotShareClient.isSafeName($0) && !$0.hasPrefix(".") }) else {
-            throw APIError.unsafePath(path)
+        // Dot names: never at the top (copyparty's .hist, the dashboard's
+        // .admin and .pub), and below it only in the admin's inbox, where a
+        // visitor may have sent one.
+        for (index, segment) in segments.enumerated() {
+            guard DepotShareClient.isSafeName(segment),
+                  !segment.hasPrefix(".") || (account == .admin && index > 0) else {
+                throw APIError.unsafePath(path)
+            }
         }
         let root = account.root.split(separator: "/").map(String.init)
         guard segments.starts(with: root) else { throw APIError.unsafePath(path) }
@@ -187,7 +193,16 @@ struct DepotAPI: Sendable {
         }
         /// The remote path of the shared item ("/partages/…/file" or "/partages/…/folder").
         var remotePath: String { "/" + path + (files.count == 1 ? "/" + files[0] : "") }
+        /// What deleting this share's files removes: the shared folder, or
+        /// only the shared files (never their parent folder).
+        var remotePaths: [String] {
+            isFolder ? ["/" + path] : files.map { "/" + path + "/" + $0 }
+        }
         func isExpired(now: Date = Date()) -> Bool { expires.map { $0 <= now } ?? false }
+        /// No expiry, or one set so far away that it means "Jamais".
+        func isNever(now: Date = Date()) -> Bool {
+            expires.map { $0.timeIntervalSince(now) > DepotAPI.neverThreshold } ?? true
+        }
 
         func link(site: String = "https://depot.tranie.org", prefix: String = "/envoi/") -> String {
             let encode: (String) -> String = {
@@ -221,8 +236,8 @@ struct DepotAPI: Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let files = filesCell == "---" || filesCell.isEmpty ? [] :
                 filesCell.components(separatedBy: "<br />").map { unescape($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            let t0 = Double(cells[7].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-            let t1 = Double(cells[8].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            let t0 = finite(cells[7]) ?? 0
+            let t1 = finite(cells[8]) ?? 0
             shares.append(Share(
                 key: key, path: source, files: files,
                 permissions: cells[4].trimmingCharacters(in: .whitespacesAndNewlines),
@@ -254,17 +269,30 @@ struct DepotAPI: Sendable {
         _ = try await send(try request(try rootURL(query: query), method: "POST"))
     }
 
-    /// Sets a link's lifetime from now (0 = no expiry). copyparty can only
-    /// move an expiry, so this revokes the key and makes it again with the
-    /// same key: the link the recipients have keeps working.
+    /// "Jamais" through copyparty's own edit: an expiry 100 years out.
+    static let neverMinutes = 100 * 365 * 24 * 60
+    /// An expiry further than this shows as "Jamais".
+    static let neverThreshold: TimeInterval = 50 * 365 * 24 * 3600
+
+    /// The `eshare` minutes that give `share` a lifetime of `minutes` from
+    /// now (0 = "Jamais"), or nil when nothing changes. copyparty adds the
+    /// minutes to the expiry, or to now for a link with none or expired.
+    static func eshareDelta(for share: Share, minutes: Int, now: Date = Date()) -> Int? {
+        if minutes == 0 && share.expires == nil { return nil }
+        let wanted = Double(minutes == 0 ? neverMinutes : minutes)
+        guard let expires = share.expires, !share.isExpired(now: now) else { return Int(wanted) }
+        let delta = (now.timeIntervalSince1970 + wanted * 60 - expires.timeIntervalSince1970) / 60
+        guard delta.isFinite, abs(delta) < Double(Int32.max) else { return nil }
+        let rounded = Int(delta.rounded())
+        return rounded == 0 ? nil : rounded
+    }
+
+    /// Sets a link's lifetime from now (0 = "Jamais") with copyparty's own
+    /// edit, so the key, password and permissions stay as they are and the
+    /// link never disappears in between.
     func setExpiry(_ share: Share, minutes: Int, now: Date = Date()) async throws {
-        if minutes > 0, let expires = share.expires, !share.isExpired(now: now) {
-            let delta = Int(((now.timeIntervalSince1970 + Double(minutes) * 60) - expires.timeIntervalSince1970) / 60)
-            try await extendShare(key: share.key, minutes: delta)
-            return
-        }
-        try await revokeShare(key: share.key)
-        try await createShare(key: share.key, share: share, minutes: minutes)
+        guard let delta = Self.eshareDelta(for: share, minutes: minutes, now: now) else { return }
+        try await extendShare(key: share.key, minutes: delta)
     }
 
     /// A new link for the same item (a new key), with its own lifetime.
@@ -278,7 +306,11 @@ struct DepotAPI: Sendable {
         if share.permissions.contains("r") { perms.append("read") }
         if share.permissions.contains("g") || perms.isEmpty { perms.append("get") }
         let vps = share.isFolder ? ["/" + share.path + "/"] : share.files.map { "/" + share.path + "/" + $0 }
-        for vp in vps { _ = try checkedSegments(vp) }
+        // Never a share of /partages itself or of a whole day's folder
+        // (/partages/<date>), which would publish every upload of that day.
+        for vp in vps where try checkedSegments(vp).count < 3 && account == .partage {
+            throw APIError.unsafePath(vp)
+        }
         var request = try request(try rootURL(query: "share"), method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["k": key, "vp": vps, "pw": "", "exp": minutes > 0 ? String(minutes) : "",
@@ -297,16 +329,21 @@ struct DepotAPI: Sendable {
         var isFolder: Bool
         var size: Int64
         var modified: Date
+        /// Set for a name OpenYoink cannot act on safely, or a hidden file
+        /// someone sent: shown with this warning instead of being hidden.
+        var warning: String?
         var id: String { path }
     }
 
     /// `GET <folder>/?ls`: the folder's entries.
     func list(_ folder: String) async throws -> [Entry] {
         let data = try await send(try request(try url(forPath: folder, directory: true, query: "ls")))
-        return try Self.parseListing(data, folder: folder)
+        return try Self.parseListing(data, folder: folder, showOdd: account == .admin)
     }
 
-    static func parseListing(_ data: Data, folder: String) throws -> [Entry] {
+    /// `showOdd` (the inbox): hidden and odd names are listed with a
+    /// warning, except the server's own dot folders at the top.
+    static func parseListing(_ data: Data, folder: String, showOdd: Bool = false) throws -> [Entry] {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw APIError.badResponse("ls")
         }
@@ -316,10 +353,21 @@ struct DepotAPI: Sendable {
                 guard let href = item["href"] as? String else { return nil }
                 let raw = href.hasSuffix("/") ? String(href.dropLast()) : href
                 let name = raw.removingPercentEncoding ?? raw
-                guard DepotShareClient.isSafeName(name), !name.hasPrefix(".") else { return nil }
-                return Entry(name: name, path: base + "/" + name, isFolder: isFolder,
+                var warning: String?
+                if !DepotShareClient.isSafeName(name) {
+                    guard showOdd else { return nil }
+                    warning = "nom inhabituel : aucune action possible"
+                } else if name.hasPrefix(".") {
+                    guard showOdd, !base.isEmpty else { return nil }
+                    warning = "fichier caché"
+                }
+                let display = name.unicodeScalars.map {
+                    CharacterSet.controlCharacters.contains($0) ? "?" : String($0)
+                }.joined()
+                return Entry(name: display, path: base + "/" + name, isFolder: isFolder,
                              size: (item["sz"] as? NSNumber)?.int64Value ?? 0,
-                             modified: Date(timeIntervalSince1970: (item["ts"] as? NSNumber)?.doubleValue ?? 0))
+                             modified: Date(timeIntervalSince1970: finiteNumber(item["ts"]) ?? 0),
+                             warning: warning)
             }
         }
         return entries("dirs", folder: true) + entries("files", folder: false)
@@ -391,6 +439,15 @@ struct DepotAPI: Sendable {
     }
 
     // MARK: - Helpers
+
+    private static func finite(_ text: String) -> Double? {
+        Double(text.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isFinite ? $0 : nil }
+    }
+
+    private static func finiteNumber(_ value: Any?) -> Double? {
+        guard let number = (value as? NSNumber)?.doubleValue, number.isFinite else { return nil }
+        return number
+    }
 
     private static func matches(_ text: String, pattern: String) -> [String] {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }

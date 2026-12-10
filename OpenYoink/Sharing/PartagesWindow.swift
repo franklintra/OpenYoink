@@ -149,7 +149,7 @@ final class PartagesModel {
         await run {
             let api = try self.need(self.partage)
             for share in selected { try await api.revokeShare(key: share.key) }
-            try await api.delete(selected.map(\.remotePath))
+            try await api.delete(selected.flatMap(\.remotePaths))
             self.shares = try await api.listShares()
         }
     }
@@ -241,7 +241,7 @@ final class PartagesModel {
             for url in urls {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if let problem = ShareInputCheck.problem(with: url) {
+                if let problem = await ShareInputCheck.problemAsync(with: url) {
                     throw DepotAPI.APIError.unsafePath("\(url.lastPathComponent) : \(problem)")
                 }
                 guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
@@ -254,31 +254,71 @@ final class PartagesModel {
         }
     }
 
+    /// Downloads into a folder the user picks. The names come from
+    /// strangers, so nothing on the Mac is ever removed or replaced: a taken
+    /// name gets " 2", " 3"…, and each file is quarantined like a browser
+    /// download.
     func download(_ selected: [DepotAPI.Entry]) async {
-        let files = selected.filter { !$0.isFolder }
-        guard !files.isEmpty, let destination = Self.chooseDestination(for: files) else { return }
+        let files = selected.filter { !$0.isFolder && $0.warning?.hasPrefix("nom") != true }
+        guard !files.isEmpty, let destination = Self.chooseDestination() else { return }
         await run {
             let api = try self.need(self.admin)
+            let scoped = destination.startAccessingSecurityScopedResource()
+            defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
             for entry in files {
                 let temporary = try await api.download(entry.path)
-                let target = files.count == 1 ? destination : destination.appendingPathComponent(entry.name)
-                let scoped = destination.startAccessingSecurityScopedResource()
-                defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
-                if FileManager.default.fileExists(atPath: target.path) {
-                    try FileManager.default.removeItem(at: target)
-                }
-                try FileManager.default.moveItem(at: temporary, to: target)
+                defer { try? FileManager.default.removeItem(at: temporary) }
+                let target = try Self.placeDownload(temporary, named: entry.name, in: destination)
+                Self.quarantine(target)
             }
             self.flash(files.count == 1 ? "Fichier téléchargé" : "\(files.count) fichiers téléchargés")
         }
     }
 
-    private static func chooseDestination(for files: [DepotAPI.Entry]) -> URL? {
-        if files.count == 1 {
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = files[0].name
-            return panel.runModal() == .OK ? panel.url : nil
+    /// A local file name from a stranger's name: one component, not hidden.
+    nonisolated static func safeLocalName(_ name: String) -> String {
+        var cleaned = name.map { "/:\u{0}".contains($0) ? "_" : String($0) }.joined()
+        while cleaned.hasPrefix(".") { cleaned = "_" + cleaned.dropFirst() }
+        return cleaned.isEmpty ? "fichier" : cleaned
+    }
+
+    /// Moves `file` into `directory` under a free name. Never removes or
+    /// replaces anything: the move itself fails if the name was taken in
+    /// between, and the next free name is tried.
+    nonisolated static func placeDownload(_ file: URL, named name: String, in directory: URL,
+                                          fileManager: FileManager = .default) throws -> URL {
+        let safe = safeLocalName(name)
+        let base = (safe as NSString).deletingPathExtension
+        let ext = (safe as NSString).pathExtension
+        for index in 1...999 {
+            let candidate = index == 1 ? safe : (ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)")
+            let target = directory.appendingPathComponent(candidate, isDirectory: false)
+            guard target.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL else {
+                throw DepotAPI.APIError.unsafePath(name)
+            }
+            // Not fileExists: it follows links, and a dangling one would be replaced.
+            if (try? fileManager.attributesOfItem(atPath: target.path)) != nil { continue }
+            do {
+                try fileManager.moveItem(at: file, to: target)
+                return target
+            } catch CocoaError.fileWriteFileExists {
+                continue
+            }
         }
+        throw DepotAPI.APIError.unsafePath(name)
+    }
+
+    private static func quarantine(_ url: URL) {
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "OpenYoink",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String,
+        ]
+        var target = url
+        try? target.setResourceValues(values)
+    }
+
+    private static func chooseDestination() -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -449,7 +489,7 @@ private struct LinksTable: View {
     }
 
     static func expiry(_ share: DepotAPI.Share) -> String {
-        guard let expires = share.expires else { return "Jamais" }
+        guard let expires = share.expires, !share.isNever() else { return "Jamais" }
         if share.isExpired() { return "Expiré" }
         return expires.formatted(.dateTime.day().month().hour().minute())
     }
@@ -484,7 +524,13 @@ private struct FilesBrowser: View {
             .padding(.horizontal, 10).padding(.bottom, 6)
             Table(entries, selection: $selection) {
                 TableColumn("Nom") { entry in
-                    Label(entry.name, systemImage: entry.isFolder ? "folder" : "doc")
+                    if let warning = entry.warning {
+                        Label(entry.name, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .help(warning)
+                    } else {
+                        Label(entry.name, systemImage: entry.isFolder ? "folder" : "doc")
+                    }
                 }
                 .width(min: 200, ideal: 340)
                 TableColumn("Taille") { entry in

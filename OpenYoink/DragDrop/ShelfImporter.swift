@@ -30,7 +30,7 @@ final class ShelfImporter {
     /// Fork: password managers mark secrets as concealed or transient. The
     /// shelf persists what it holds, so it never takes those.
     private func clipboardHoldsSecret() -> Bool {
-        let types = Set((NSPasteboard.general.types ?? []).map(\.rawValue))
+        let types = ClipboardHistoryPolicy.allTypes(of: NSPasteboard.general)
         guard !types.isDisjoint(with: ClipboardHistoryPolicy.sensitiveTypes) else { return false }
         shelfNotice.show("Le presse-papiers contient un secret : il ne va pas sur l'étagère.")
         return true

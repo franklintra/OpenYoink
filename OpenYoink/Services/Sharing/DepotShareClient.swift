@@ -57,9 +57,11 @@ struct DepotShareClient: Sendable {
     let baseURL: URL
     let account: String
 
-    /// The base URL from the defaults, if it is safe: https anywhere, or plain
-    /// http only to a tailnet address (100.64.0.0/10, WireGuard-encrypted) or
-    /// a *.ts.net name. Anything else falls back to the default relay.
+    /// The only hosts the password may go to: the VPS's tailnet name.
+    static let allowedHosts: Set<String> = ["personal-vps.tail2293cd.ts.net"]
+
+    /// The base URL from the defaults, if it is safe: https to a pinned host
+    /// (another port is fine). Anything else falls back to the default.
     static func fromDefaults(_ defaults: UserDefaults = .standard) -> DepotShareClient? {
         let configured = defaults.string(forKey: SettingsKeys.depotShareBaseURL).flatMap(URL.init(string:))
         guard let base = [configured, defaultBaseURL].compactMap({ $0 }).first(where: isAllowedTransport) else {
@@ -71,12 +73,7 @@ struct DepotShareClient: Sendable {
     static func isAllowedTransport(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty,
               url.user == nil, url.password == nil else { return false }
-        if scheme == "https" { return true }
-        guard scheme == "http" else { return false }
-        if host.hasSuffix(".ts.net") { return true }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
-        return parts[0] == 100 && (64...127).contains(parts[1])
+        return scheme == "https" && allowedHosts.contains(host)
     }
 
     /// The default link lifetime: the user's `depotShareExpiryMinutes`, or 7 days.
@@ -156,7 +153,10 @@ struct DepotShareClient: Sendable {
     /// `replace` overwrites a file of the same name (the account needs
     /// delete access): the queue sends it, because each job writes into its
     /// own random folder and a retry must not leave "name-<time>" copies.
+    /// `timeout` is the idle time allowed while the server is silent; an
+    /// expand upload waits for the hook (t600 in copyparty.conf).
     func upload(fileURL: URL, remoteFolder: String, name: String, replace: Bool = false,
+                timeout: TimeInterval = 300,
                 progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> String {
         guard Self.isSafeRelativePath(name) else { throw ClientError.invalidName }
         let password = try password()
@@ -166,7 +166,7 @@ struct DepotShareClient: Sendable {
         request.setValue(password, forHTTPHeaderField: "PW")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         if replace { request.setValue("1", forHTTPHeaderField: "Replace") }
-        request.timeoutInterval = 300
+        request.timeoutInterval = timeout
 
         let delegate = UploadProgressDelegate(progress: progress)
         // A 5xx gets two quick retries before the job waits for the queue
@@ -194,7 +194,8 @@ struct DepotShareClient: Sendable {
     /// "read" + "get" inside one folder (`isFolder`), never above it.
     /// copyparty enforces the expiry itself: a timer drops expired shares and
     /// a reload never serves them again.
-    func makeLink(remotePath: String, expiryMinutes: Int, isFolder: Bool = false) async throws -> String {
+    func makeLink(remotePath: String, expiryMinutes: Int, isFolder: Bool = false,
+                  key: String = DepotShareClient.randomToken(length: 20)) async throws -> String {
         let password = try password()
         var request = URLRequest(url: try url(forPath: "/", query: "share"))
         request.httpMethod = "POST"
@@ -202,7 +203,7 @@ struct DepotShareClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 60
         let body: [String: Any] = [
-            "k": Self.randomToken(length: 20),
+            "k": key,
             "vp": [isFolder ? (remotePath.hasSuffix("/") ? remotePath : remotePath + "/") : remotePath],
             "pw": "",
             "exp": expiryMinutes > 0 ? String(expiryMinutes) : "",
@@ -249,12 +250,23 @@ struct DepotShareClient: Sendable {
         return URLSession(configuration: configuration)
     }()
 
-    /// Network errors that mean "try again when the network is back".
+    /// Errors that mean "try again when the network or the server is
+    /// back": connectivity, timeouts and 5xx. A certificate, URL or other
+    /// URL error is final.
     static func isTransient(_ error: any Error) -> Bool {
-        if let urlError = error as? URLError { return urlError.code != .cancelled }
         if case ClientError.server = error { return true }
-        return false
+        guard let urlError = error as? URLError else { return false }
+        return transientCodes.contains(urlError.code)
     }
+
+    static let transientCodes: Set<URLError.Code> = [
+        .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost,
+        .cannotFindHost, .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed,
+        .callIsActive, .resourceUnavailable,
+    ]
+
+    /// After this many tries a job is set aside with a visible error.
+    static let maxAttempts = 30
 }
 
 private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
