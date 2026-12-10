@@ -383,6 +383,10 @@ private struct TriggerSettingsTab: View {
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
 
+                Toggle("Show the shelf next to the pointer", isOn: $settings.showShelfAtCursorOnDrag)
+                    .disabled(settings.dragAutoAppearMode != .immediate)
+                Toggle("Haptic feedback", isOn: $settings.hapticFeedbackEnabled)
+
                 Picker("Sensitivity", selection: $settings.edgeTriggerSensitivity) {
                     Text("Low").tag(TriggerSensitivity.low)
                     Text("Medium").tag(TriggerSensitivity.medium)

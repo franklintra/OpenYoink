@@ -62,6 +62,9 @@ final class ShelfWindowController: NSObject {
     let classicReveal = ShelfRevealState()
 
     private var isClassicMorphing = false
+    /// Fork: the pointer location when a drag opened the shelf beside it
+    /// (Yoink's "move to cursor location on drag start"). Cleared on hide.
+    private var cursorAnchor: CGPoint?
     private var isClassicLayoutDeferred = false
     private var classicResizeGeneration: UInt = 0
     private static let classicSurfaceInset: CGFloat = 8
@@ -287,6 +290,14 @@ final class ShelfWindowController: NSObject {
         }
     }
 
+    /// Fork: opens the classic shelf next to `point` (screen coordinates)
+    /// instead of at its edge. A shelf already on screen stays where it is.
+    func showShelfAtCursor(_ point: CGPoint) {
+        guard !appState.isShelfVisible else { return }
+        cursorAnchor = point
+        showShelf(animated: true)
+    }
+
     func showShelf(animated: Bool = true, takeKeyboardFocus: Bool = false) {
         onClassicPresentationRequested?()
         let animated = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -350,6 +361,7 @@ final class ShelfWindowController: NSObject {
     }
 
     private func classicRevealOrigin(for panelFrame: NSRect) -> CGRect? {
+        if cursorAnchor != nil { return nil }
         let surface = panelFrame.insetBy(dx: Self.classicSurfaceInset, dy: Self.classicSurfaceInset)
         let visibleFrame = Self.screen(containing: CGPoint(x: panelFrame.midX, y: panelFrame.midY))
             .visibleFrame
@@ -461,6 +473,7 @@ final class ShelfWindowController: NSObject {
         // Retire the glass before the tab can be shown, with no independent
         // fade timer and no run-loop gap between the two window operations.
         classicPanel.orderOut(nil)
+        cursorAnchor = nil
         isClassicLayoutDeferred = false
         isClassicMorphing = false
         appState.hideShelf()
@@ -556,6 +569,25 @@ final class ShelfWindowController: NSObject {
     // MARK: - Layout
 
     private func classicTargetFrame() -> NSRect {
+        let frame = classicEdgeTargetFrame()
+        guard let anchor = cursorAnchor else { return frame }
+        return Self.frame(frame, besideCursor: anchor)
+    }
+
+    /// Puts the panel just right of the pointer (left if it does not fit),
+    /// vertically centred on it, inside the visible frame of its screen.
+    static func frame(_ frame: NSRect, besideCursor anchor: CGPoint) -> NSRect {
+        let visible = screen(containing: anchor).visibleFrame
+        let gap: CGFloat = 16
+        var x = anchor.x + gap
+        if x + frame.width > visible.maxX { x = anchor.x - gap - frame.width }
+        x = min(max(x, visible.minX), visible.maxX - frame.width)
+        var y = anchor.y - frame.height / 2
+        y = min(max(y, visible.minY), visible.maxY - frame.height)
+        return NSRect(x: x, y: y, width: frame.width, height: frame.height)
+    }
+
+    private func classicEdgeTargetFrame() -> NSRect {
         ShelfLayoutEngine.targetFrame(
             position: settings.shelfPosition,
             width: settings.shelfWidth,
@@ -582,7 +614,9 @@ final class ShelfWindowController: NSObject {
     }
 
     private func classicHiddenFrame(for frame: NSRect) -> NSRect {
-        ShelfLayoutEngine.hiddenFrame(for: frame, position: settings.shelfPosition)
+        // Beside the pointer the shelf fades in place; it has no edge to slide to.
+        if cursorAnchor != nil { return frame }
+        return ShelfLayoutEngine.hiddenFrame(for: frame, position: settings.shelfPosition)
     }
 
     private static func screenGeometries() -> [ShelfLayoutEngine.ScreenGeometry] {

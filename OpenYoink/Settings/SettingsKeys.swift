@@ -51,6 +51,13 @@ enum SettingsKeys {
     static let edgeTriggerSensitivity = prefix + "edgeTriggerSensitivity"
     static let hotKeyShortcut = prefix + "hotKeyShortcut"
     static let ignoredAppBundleIDs = prefix + "ignoredAppBundleIDs"
+    /// Fork: Yoink's "move to cursor location on drag start".
+    static let showShelfAtCursorOnDrag = prefix + "showShelfAtCursorOnDrag"
+    /// Fork: trackpad haptic tick when a drag enters the shelf and on drop.
+    static let hapticFeedbackEnabled = prefix + "hapticFeedbackEnabled"
+    /// Fork: depot.tranie.org share settings (no UI; set with `defaults`).
+    static let depotShareBaseURL = prefix + "depotShareBaseURL"
+    static let depotShareExpiryMinutes = prefix + "depotShareExpiryMinutes"
     static let legacyModules: [(String, IslandModuleID)] = [
         (islandShelfEnabled, .shelf), (islandTimerEnabled, .timer),
         (islandBatteryEnabled, .battery), (islandMediaEnabled, .media),
@@ -64,10 +71,11 @@ enum SettingsKeys {
             shelfPosition: SettingsStore.ShelfPosition.right.rawValue,
             shelfPresentationMode: SettingsStore.ShelfPresentationMode.classic.rawValue,
             classicShelfEnabled: true,
-            islandEnabled: true,
+            // Fork: Island off by default (boringNotch owns the notch).
+            islandEnabled: false,
             islandDisplayTarget: SettingsStore.IslandDisplayTarget.main.persistedValue,
             islandShelfEnabled: true,
-            preferredShelfSurface: SettingsStore.PreferredShelfSurface.island.rawValue,
+            preferredShelfSurface: SettingsStore.PreferredShelfSurface.classic.rawValue,
             islandHoverRevealEnabled: false,
             islandDragApproachEnabled: false,
             islandTimerEnabled: true,
@@ -88,7 +96,7 @@ enum SettingsKeys {
             autoHideWhenEmpty: true,
             dragOutRemovalPolicy: SettingsStore.DragOutRemovalPolicy.keep.rawValue,
             language: SettingsStore.LanguagePreference.system.rawValue,
-            autoUpdateCheckEnabled: true,
+            autoUpdateCheckEnabled: false,
             hotKeyEnabled: true,
             hotKeyDoublePressSavesClipboard: true,
             shakeTriggerEnabled: false,
@@ -96,5 +104,7 @@ enum SettingsKeys {
             shakeSensitivity: TriggerSensitivity.medium.rawValue,
             edgeTriggerSensitivity: TriggerSensitivity.medium.rawValue,
             ignoredAppBundleIDs: [String](),
+            showShelfAtCursorOnDrag: true,
+            hapticFeedbackEnabled: true,
     ] }
 }

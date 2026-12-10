@@ -25,11 +25,15 @@ final class OnboardingDragContext {
 }
 
 struct OnboardingLaunchPolicy: Equatable, Sendable {
+    static let skipsAutomaticTour = true
+
     static func shouldAutomaticallyShow(onboardingVersion: Int,
                                         hadPersistedVersion: Bool,
                                         hasLegacyInstallEvidence: Bool,
                                         hasPendingSession: Bool) -> Bool {
         if hasPendingSession { return true }
+        // Fork: never show the first-run tour by itself (it stays in the menu).
+        if skipsAutomaticTour { return false }
         guard onboardingVersion < 1 else { return false }
         if hadPersistedVersion { return true }
         return !hasLegacyInstallEvidence

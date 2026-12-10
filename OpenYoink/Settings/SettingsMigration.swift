@@ -68,10 +68,11 @@ struct SettingsMigration {
             let isFreshInstall = !hadOnboarding
                 && legacyPresentationMode != .island
             if isFreshInstall {
+                // Fork: classic side shelf only, like Yoink.
                 resolvedClassicShelfEnabled = true
-                resolvedIslandEnabled = true
+                resolvedIslandEnabled = false
                 resolvedIslandShelfEnabled = true
-                resolvedPreferredSurface = .island
+                resolvedPreferredSurface = .classic
             } else {
                 resolvedClassicShelfEnabled = legacyPresentationMode == .classic
                 resolvedIslandEnabled = legacyPresentationMode == .island
@@ -111,8 +112,11 @@ struct SettingsMigration {
         }
         if legacyEdgeTriggerEnabled {
             defaults.set(SettingsStore.DragAutoAppearMode.edgeOnly.rawValue, forKey: SettingsKeys.dragAutoAppearMode)
+            return .edgeOnly
         }
-        return .edgeOnly
+        // Fork: Yoink's showOnlyIfMouseAtEdge = 0, the shelf appears as soon
+        // as a drag starts.
+        return .immediate
     }
 
     func resolveModules(configurationData: Data?, existingInstallation: Bool,

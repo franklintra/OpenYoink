@@ -541,6 +541,17 @@ final class SettingsStore {
         didSet { save(ignoredAppBundleIDs, forKey: SettingsKeys.ignoredAppBundleIDs) }
     }
 
+    /// Fork: with "Show immediately", open the shelf next to the pointer
+    /// instead of at its screen edge (Yoink's moveToCursorLocationOnDragInit).
+    var showShelfAtCursorOnDrag: Bool {
+        didSet { save(showShelfAtCursorOnDrag, forKey: SettingsKeys.showShelfAtCursorOnDrag) }
+    }
+
+    /// Fork: trackpad haptic feedback when a drag enters the shelf.
+    var hapticFeedbackEnabled: Bool {
+        didSet { save(hapticFeedbackEnabled, forKey: SettingsKeys.hapticFeedbackEnabled) }
+    }
+
     /// Adds a bundle ID to the ignore list in Settings. Trims
     /// whitespace and dedupes case-insensitively, mirroring the matching
     /// rules of `IgnoreListService.isIgnored`.
@@ -613,7 +624,8 @@ final class SettingsStore {
         if let data = defaults.data(forKey: SettingsKeys.clipboardHistoryShortcut) {
             clipboardHistoryShortcut = (try? JSONDecoder().decode(HotKeyShortcut?.self, from: data)) ?? nil
         } else {
-            clipboardHistoryShortcut = HotKeyShortcut(keyCode: 9, command: true, shift: true, option: false, control: false)
+            // Fork: no default ⌘⇧V, Pesty owns the clipboard history.
+            clipboardHistoryShortcut = nil
         }
         shelfPosition = read(ShelfPosition.self, SettingsKeys.shelfPosition, fallback: .right)
         let surfaces = migration.resolveSurfaces(hadOnboarding: hadPersistedOnboardingVersion)
@@ -691,6 +703,8 @@ final class SettingsStore {
             hotKeyShortcut = .default
         }
         ignoredAppBundleIDs = defaults.stringArray(forKey: SettingsKeys.ignoredAppBundleIDs) ?? []
+        showShelfAtCursorOnDrag = defaults.bool(forKey: SettingsKeys.showShelfAtCursorOnDrag)
+        hapticFeedbackEnabled = defaults.bool(forKey: SettingsKeys.hapticFeedbackEnabled)
         // A valid primary configuration wins on every launch. Refresh the
         // legacy keys immediately, including when the user has never
         // changes a module in this process.
