@@ -633,6 +633,10 @@ final class EdgeTabView: NSView {
         if dragMoved {
             dragMoved = false
             onReposition?(pendingOffset, position)
+        } else if event.clickCount == 2 {
+            // Fork: the first click already opened the shelf; the second
+            // opens the Partages window.
+            PartagesWindowController.shared.show()
         } else {
             onClick?()
         }

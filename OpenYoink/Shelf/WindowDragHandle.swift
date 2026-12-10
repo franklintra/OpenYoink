@@ -31,6 +31,11 @@ final class WindowDragHandleView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
+        // Fork: a double-click on the header opens the Partages window.
+        if event.clickCount == 2 {
+            PartagesWindowController.shared.show()
+            return
+        }
         window.performDrag(with: event)
         onDragEnded?(window.frame)
     }

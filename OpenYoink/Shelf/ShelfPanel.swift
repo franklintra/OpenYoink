@@ -71,6 +71,23 @@ final class ShelfPanel: NSPanel {
         }
     }
 
+    /// Fork: a double-click on the shelf's own surface (empty area, header)
+    /// opens the Partages window. Cards keep their double-click (open), and
+    /// controls, text and the drag handle (see WindowDragHandleView) are left
+    /// alone; single clicks and drags pass through untouched.
+    override func sendEvent(_ event: NSEvent) {
+        super.sendEvent(event)
+        guard event.type == .leftMouseUp, event.clickCount == 2, let contentView,
+              let hit = contentView.hitTest(contentView.convert(event.locationInWindow, from: nil)) else { return }
+        var view: NSView? = hit
+        while let current = view {
+            if current is CardDragSourceAnchorView || current is WindowDragHandleView
+                || current is NSControl || current is NSText { return }
+            view = current.superview
+        }
+        PartagesWindowController.shared.show()
+    }
+
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) == true { return }
         super.keyDown(with: event)

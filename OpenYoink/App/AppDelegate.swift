@@ -5,6 +5,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let services = AppServices()
     private let shareServiceProvider = ShareServiceProvider()
 
+    /// Fork: true when this launch is a plain "open the app" from the
+    /// Finder, Launchpad or a launcher, false at login (the login item's
+    /// open event carries keyAELaunchedAsLogInItem) or for a Services launch.
+    private var openedByUser = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         if AppPaths.isUITesting {
             // This is a fixed child of the app container's temporary
@@ -30,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The launch's open event is current only here.
+        if let event = NSAppleEventManager.shared().currentAppleEvent,
+           event.eventClass == kCoreEventClass, event.eventID == kAEOpenApplication {
+            openedByUser = event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue != keyAELaunchedAsLogInItem
+        }
         NSApp.setActivationPolicy(.accessory)
 
         let hasLegacyInstallEvidence = services.maintenance.legacyInstallEvidence()
@@ -67,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             services.onboardingController.startAtLaunch(
                 hasLegacyInstallEvidence: hasLegacyInstallEvidence
             )
+            if openedByUser { PartagesWindowController.shared.show() }
         }
     }
 
@@ -79,8 +90,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Fork: opening the running app again brings the Partages window
+    /// forward (one window; Settings stays in the menu bar item).
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        services.settingsWindowController.show()
+        PartagesWindowController.shared.show()
         return false
     }
 
