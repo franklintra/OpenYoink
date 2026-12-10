@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let services = AppServices()
+    private let shareServiceProvider = ShareServiceProvider()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         if AppPaths.isUITesting {
@@ -53,6 +54,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             services.clipboardHistoryStore.updateRecording()
         }
         services.maintenance.run()
+        if !AppPaths.isUITesting {
+            // Fork: Finder actions and the depot.tranie.org share queue.
+            NSApp.servicesProvider = shareServiceProvider
+            NSUpdateDynamicServices()
+            services.startSharing()
+        }
 
         if AppPaths.isUITesting {
             presentRequestedUITestSurface()

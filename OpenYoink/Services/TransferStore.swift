@@ -84,6 +84,16 @@ struct TransferTask: Identifiable, Equatable, Sendable {
     var expectedCount: Int?
 }
 
+/// Fork: progress of the depot.tranie.org share queue, shown in the shelf's
+/// transfer strip when no import or export batch is on screen.
+struct ShareUploadStatus: Equatable, Sendable {
+    var title: String
+    var detail: String
+    /// 0…1 while a file is going up; nil while waiting.
+    var fraction: Double?
+    var isWaiting: Bool
+}
+
 /// Runtime status appended to a card's VoiceOver label. It intentionally stays
 /// outside ShelfItem so transient transfer state never enters shelf.json.
 enum TransferItemAccessibilityStatus: Equatable, Sendable {
@@ -122,6 +132,15 @@ final class TransferStore {
 
     private(set) var tasks: [TransferTask] = []
     private(set) var visibleTaskIDs: Set<UUID> = []
+    /// Fork: see `ShareUploadStatus`.
+    private(set) var shareUploadStatus: ShareUploadStatus?
+
+    func setShareUploadStatus(_ status: ShareUploadStatus?) {
+        guard status != shareUploadStatus else { return }
+        let wasVisible = hasVisibleActivity
+        shareUploadStatus = status
+        notifyVisibilityChange(ifPreviously: wasVisible)
+    }
 
     /// ShelfWindowController uses this only to recalculate compact height when
     /// the strip appears or disappears. SwiftUI observes the task values.
@@ -144,7 +163,7 @@ final class TransferStore {
         visibleTasks.max { $0.startedAt < $1.startedAt }
     }
 
-    var hasVisibleActivity: Bool { currentTask != nil }
+    var hasVisibleActivity: Bool { currentTask != nil || shareUploadStatus != nil }
 
     /// Drag-out sessions currently in flight.
     ///

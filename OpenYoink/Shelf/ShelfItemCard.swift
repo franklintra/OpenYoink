@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Visible, non-color-only card state. Completed transfers deliberately resolve
 /// to nil so the normal ready card remains quiet.
@@ -97,6 +98,8 @@ struct ShelfItemCard: View {
     @Environment(\.shelfPresentationStyle) private var presentationStyle
     @Environment(\.shelfSelectionMode) private var selectionMode
     @Environment(SettingsStore.self) private var settings
+    /// Fork: the share actions act on the whole selection when this card is in it.
+    @Environment(ShelfStore.self) private var store
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var cardCornerRadius: CGFloat {
@@ -628,6 +631,61 @@ struct ShelfItemCard: View {
             if action.role == .destructive { Divider() }
             Button(action.title, role: action.role, action: action.perform)
                 .disabled(!action.isEnabled)
+        }
+        if !shareTargets.isEmpty {
+            Divider()
+            if shareTargets.contains(where: Self.looksLikeMedia) {
+                Button("Partager sur share.tranie.org") {
+                    ShareCoordinator.shared.shareToImmich(resolvedShareURLs())
+                }
+            }
+            depotMenu("Partager sur depot.tranie.org", zipLink: false)
+            if shareTargets.contains(where: { $0.kind == .folder }) {
+                depotMenu("Partager sur depot.tranie.org (lien zip)", zipLink: true)
+            }
+            Button("Gérer les partages…") { PartagesWindowController.shared.show() }
+        }
+    }
+
+    // MARK: - Fork: share actions
+
+    /// The link durations; `zipLink` copies a folder's zip download link.
+    private func depotMenu(_ title: String, zipLink: Bool) -> some View {
+        Menu(title) {
+            let defaultMinutes = DepotShareClient.defaultExpiryMinutes()
+            ForEach(DepotShareExpiry.allCases) { expiry in
+                Button(expiry.minutes == defaultMinutes ? "\(expiry.title) (par défaut)" : expiry.title) {
+                    ShareCoordinator.shared.shareToDepot(resolvedShareURLs(), expiryMinutes: expiry.minutes,
+                                                         zipLink: zipLink)
+                }
+            }
+        }
+    }
+
+    /// File, folder and image items of the selection (or of this card alone).
+    private var shareTargets: [ShelfItem] {
+        let pool = isSelected && store.selectedItems.count > 1 ? store.selectedItems : [item]
+        return pool.flattened.filter { candidate in
+            guard candidate.availability == .available else { return false }
+            switch candidate.kind {
+            case .file, .folder, .image: return true
+            case .text, .url, .stack: return false
+            }
+        }
+    }
+
+    private static func looksLikeMedia(_ item: ShelfItem) -> Bool {
+        if item.kind == .image { return true }
+        let name = item.fileURL?.lastPathComponent ?? item.displayName
+        guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return false }
+        return type.conforms(to: .image) || type.conforms(to: .movie)
+    }
+
+    /// Security-scoped URLs; ShareCoordinator starts and stops access itself.
+    private func resolvedShareURLs() -> [URL] {
+        guard let fileServices else { return [] }
+        return shareTargets.compactMap {
+            ItemActions.resolveFileURL(for: $0, bookmarkService: fileServices.bookmarks)
         }
     }
 

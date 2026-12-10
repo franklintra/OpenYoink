@@ -75,7 +75,47 @@ struct ShelfActivityStrip: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(Text(accessibilitySummary(for: task)))
+        } else if let upload = transferStore.shareUploadStatus {
+            shareUploadRow(upload)
         }
+    }
+
+    /// Fork: the depot.tranie.org share queue.
+    private func shareUploadRow(_ upload: ShareUploadStatus) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: upload.isWaiting ? "icloud.slash" : "icloud.and.arrow.up")
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(upload.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Text(upload.detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let fraction = upload.fraction {
+                    ProgressView(value: min(max(fraction, 0), 1))
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(minHeight: 38)
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(.thinMaterial)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(.primary.opacity(0.10), lineWidth: 1)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder

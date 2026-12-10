@@ -2,7 +2,7 @@ import AppKit
 
 @MainActor
 final class AppServices {
-    private static let uiTestingDefaultsSuite = "com.weijue.OpenYoink.UITests"
+    private static let uiTestingDefaultsSuite = "com.franklintra.openyoink.UITests"
 
     private static func makeSettingsDefaults() -> UserDefaults {
         guard AppPaths.isUITesting else { return .standard }
@@ -83,6 +83,15 @@ final class AppServices {
     )
 
     lazy var updateController = UpdateController(settings: settingsStore)
+
+    /// Fork: starts the depot.tranie.org share queue, shown in the transfer strip.
+    func startSharing() {
+        let menuBar = menuBarController
+        ShareCoordinator.shared.onActivityChange = { [weak menuBar] activity in
+            menuBar?.updateShareActivity(activity)
+        }
+        ShareCoordinator.shared.start(transferStore: transferStore)
+    }
     /// Help, voluntary issue reporting and privacy-safe local diagnostics.
     lazy var supportController = SupportController(settings: settingsStore)
 
@@ -275,6 +284,7 @@ final class AppServices {
         }
         shelfWindowController.onClassicDestinationEntered = { [weak self] in
             self?.dragAutoShowSession.destinationEntered(sequenceNumber: $0)
+            self?.performHapticFeedback()
         }
         shelfWindowController.onClassicDestinationEnded = { [weak self] in
             self?.finishDestination(sequenceNumber: $0, accepted: $1)
@@ -284,7 +294,14 @@ final class AppServices {
         }
     }
 
+    /// Fork: Yoink's haptic tick (Force Touch trackpads only).
+    private func performHapticFeedback() {
+        guard settingsStore.hapticFeedbackEnabled else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
     private func finishDestination(sequenceNumber: Int, accepted: Bool) {
+        if accepted { performHapticFeedback() }
         if dragAutoShowSession.destinationEnded(sequenceNumber: sequenceNumber, accepted: accepted),
            appState.isShelfVisible {
             shelfWindowController.hideShelf(animated: true)
@@ -297,7 +314,11 @@ final class AppServices {
         guard settingsStore.classicShelfEnabled else { return }
         guard settingsStore.dragAutoAppearMode == .immediate else { return }
         guard !appState.isShelfVisible else { return }
-        shelfWindowController.showShelf(animated: true)
+        if settingsStore.showShelfAtCursorOnDrag {
+            shelfWindowController.showShelfAtCursor(NSEvent.mouseLocation)
+        } else {
+            shelfWindowController.showShelf(animated: true)
+        }
         dragAutoShowSession.markShownAutomatically()
     }
 
