@@ -540,9 +540,10 @@ final class EdgeTabView: NSView {
         // interactive glass inflates past the tab's window on press
         // and gets clipped into a hard outline. Hover/press feedback is drawn
         // by `applyEmphasisAppearance` instead.
+        // Fork: built with the macOS 26 SDK, which lacks effectIsInteractive.
         if #available(macOS 27.0, *), let glass = nativeGlassView as? NSGlassEffectView,
-           glass.effectIsInteractive {
-            glass.effectIsInteractive = false
+           glass.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+            glass.setValue(false, forKey: "effectIsInteractive")
         }
     }
 
