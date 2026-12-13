@@ -27,8 +27,10 @@ struct ShareActivity: Equatable, Sendable {
 }
 
 /// Fork: checks a file before it is shared. Only what the user picked goes
-/// out: no symbolic link (at the top or inside a folder), no device or
-/// socket, no path with "..".
+/// out: no symbolic link or Finder alias (at the top or inside a folder), no
+/// device or socket, no path with "..". A Finder alias is a regular file of a
+/// few hundred bytes, so without this check its bookmark data went out under
+/// the original's name (a "PDF" that no viewer could open, 2026-12-13).
 enum ShareInputCheck {
     /// The same check off the main actor: a folder is walked file by file.
     static func problemAsync(with url: URL) async -> String? {
@@ -39,9 +41,10 @@ enum ShareInputCheck {
         guard url.isFileURL, url.path.hasPrefix("/") else { return "pas un fichier local" }
         if url.pathComponents.contains("..") { return "chemin refusé" }
         if let link = symlinkComponent(of: url.path) { return "lien symbolique refusé : \(link)" }
-        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isAliasFileKey, .isDirectoryKey, .isRegularFileKey]
         guard let values = try? url.resourceValues(forKeys: keys) else { return "fichier introuvable" }
         if values.isSymbolicLink == true { return "lien symbolique refusé" }
+        if values.isAliasFile == true { return aliasRefusal }
         if values.isDirectory == true { return folderProblem(url) }
         if values.isRegularFile != true { return "ni fichier ni dossier" }
         return nil
@@ -65,8 +68,10 @@ enum ShareInputCheck {
         return nil
     }
 
+    static let aliasRefusal = "alias Finder refusé : partage le fichier d'origine"
+
     private static func folderProblem(_ folder: URL) -> String? {
-        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isAliasFileKey, .isDirectoryKey, .isRegularFileKey]
         guard let enumerator = FileManager.default.enumerator(
             at: folder, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in false }
         ) else { return "dossier illisible" }
@@ -75,6 +80,7 @@ enum ShareInputCheck {
                 return "dossier illisible"
             }
             if values.isSymbolicLink == true { return "le dossier contient un lien symbolique" }
+            if values.isAliasFile == true { return "le dossier contient un alias Finder" }
             if values.isDirectory != true && values.isRegularFile != true {
                 return "le dossier contient un fichier spécial"
             }
