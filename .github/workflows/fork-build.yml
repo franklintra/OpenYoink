@@ -1,0 +1,58 @@
+# Fork only: builds the unsigned Release app for one Apple silicon Mac.
+# It is signed on the Mac at install time.
+name: Fork build
+
+on:
+  push:
+    branches: ['merge/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the newest Xcode 26
+        run: |
+          x=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          sudo xcode-select -s "$x" && xcodebuild -version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/DerivedData
+            build/SourcePackages
+          key: fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-${{ github.sha }}
+          restore-keys: |
+            fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-
+            fork-xcode26-
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project "Open-Yoink.xcodeproj" -scheme "OpenYoink" -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            -skipMacroValidation -skipPackagePluginValidation \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build > build.log 2>&1 \
+            || { grep -E 'error:|BUILD FAILED' build.log | sort -u | head -40; tail -20 build.log; exit 1; }
+          tail -3 build.log
+      - name: Package
+        run: |
+          mkdir -p artifact
+          ditto -c -k --keepParent "build/DerivedData/Build/Products/Release/OpenYoink.app" "artifact/OpenYoink.app.zip"
+          echo "$GITHUB_SHA" > artifact/COMMIT
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: artifact
+          retention-days: 14
