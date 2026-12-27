@@ -341,8 +341,11 @@ final class AppServices {
             shelfWindowController.islandDragEnded(imported: imported)
             islandDragWasActivated = false
         }
-        guard shouldHideClassic, appState.isShelfVisible else { return }
-        shelfWindowController.hideShelf(animated: true)
+        if shouldHideClassic, appState.isShelfVisible {
+            shelfWindowController.hideShelf(animated: true)
+            return
+        }
+        shelfWindowController.recoverClassicPanelAfterDrag()
     }
 
     // MARK: - Trigger wiring
