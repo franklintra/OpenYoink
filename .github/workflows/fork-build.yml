@@ -4,7 +4,9 @@ name: Fork build
 
 on:
   push:
-    branches: ['merge/**']
+    # franklin is the default branch of the fork, and GitHub shares a cache
+    # with other branches only when it comes from the default branch.
+    branches: [franklin, 'merge/**']
   workflow_dispatch:
 
 permissions:
@@ -36,6 +38,22 @@ jobs:
           restore-keys: |
             fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-
             fork-xcode26-
+      # Xcode recompiles a file when its date or inode changed, and a checkout
+      # changes both for every file. Give each file a date made from its content,
+      # so only the files that differ from the cached build look new.
+      - name: Date the sources by content
+        run: |
+          defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES
+          git ls-files -s -z | python3 -c '
+          import os, sys
+          for entry in filter(None, sys.stdin.buffer.read().split(b"\0")):
+              meta, path = entry.split(b"\t", 1)
+              mode, blob = meta.split()[:2]
+              if mode != b"160000":
+                  date = 946684800 + int(blob[:7], 16)
+                  os.utime(path, (date, date), follow_symlinks=False)
+          '
+      # File by file, not whole-module, so the cache saves the unchanged files.
       - name: Build
         run: |
           set -o pipefail
@@ -43,7 +61,8 @@ jobs:
             -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
             -clonedSourcePackagesDirPath build/SourcePackages \
             -skipMacroValidation -skipPackagePluginValidation \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build > build.log 2>&1 \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
+            SWIFT_COMPILATION_MODE=singlefile build > build.log 2>&1 \
             || { grep -E 'error:|BUILD FAILED' build.log | sort -u | head -40; tail -20 build.log; exit 1; }
           tail -3 build.log
       - name: Package
