@@ -18,7 +18,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    # The variable MAC_RUNNER of the repo picks the machine: an Avrea Mac when it
+    # is set (`mac-app runner avrea`), GitHub's own when it is not.
+    runs-on: ${{ vars.MAC_RUNNER || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
