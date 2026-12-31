@@ -36,10 +36,10 @@ jobs:
           path: |
             build/DerivedData
             build/SourcePackages
-          key: fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-${{ github.sha }}
+          key: fork-v2-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-${{ github.sha }}
           restore-keys: |
-            fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-
-            fork-xcode26-
+            fork-v2-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-
+            fork-v2-xcode26-
       # Xcode recompiles a file when its date or inode changed, and a checkout
       # changes both for every file. Give each file a date made from its content,
       # so only the files that differ from the cached build look new.
