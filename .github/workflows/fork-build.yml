@@ -56,14 +56,12 @@ jobs:
                   os.utime(path, (date, date), follow_symlinks=False)
           '
       # File by file, not whole-module, so the cache saves the unchanged files.
-      # Avrea's Swift registry has other versions than Git and no submodules: use Git.
       - name: Build
         run: |
           set -o pipefail
           xcodebuild -project "Open-Yoink.xcodeproj" -scheme "OpenYoink" -configuration Release \
             -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData \
             -clonedSourcePackagesDirPath build/SourcePackages \
-            -packageDependencySCMToRegistryTransformation none \
             -skipMacroValidation -skipPackagePluginValidation \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
             SWIFT_COMPILATION_MODE=singlefile build > build.log 2>&1 \
